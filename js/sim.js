@@ -15,15 +15,16 @@
     uint8_t: { bits: 8, s: false }, int8_t: { bits: 8, s: true },
     uint16_t: { bits: 16, s: false }, int16_t: { bits: 16, s: true },
     uint32_t: { bits: 32, s: false }, int32_t: { bits: 32, s: true },
-    uint64_t: { bits: 64, s: false }, int64_t: { bits: 64, s: true }
+    uint64_t: { bits: 64, s: false }, int64_t: { bits: 64, s: true },
+    bool: { bits: 8, s: false, bool: true }   // aus <stdbool.h>: 1 Byte, nur 0 oder 1
   };
   Object.keys(T).forEach(function (k) {
     var i = T[k], b = BigInt(i.bits);
     i.bytes = i.bits / 8;
     i.min = i.s ? -(1n << (b - 1n)) : 0n;
-    i.max = i.s ? (1n << (b - 1n)) - 1n : (1n << b) - 1n;
+    i.max = i.bool ? 1n : i.s ? (1n << (b - 1n)) - 1n : (1n << b) - 1n;
   });
-  function wrapT(v, t) { var i = T[t]; return i.s ? BigInt.asIntN(i.bits, v) : BigInt.asUintN(i.bits, v); }
+  function wrapT(v, t) { var i = T[t]; if (i.bool) return v !== 0n ? 1n : 0n; return i.s ? BigInt.asIntN(i.bits, v) : BigInt.asUintN(i.bits, v); }
   function promote(t) { return T[t].bits < 16 ? 'int16_t' : t; }
   function common(a, b) {
     a = promote(a); b = promote(b);
@@ -41,8 +42,6 @@
     long: '`long` ist auf dem AVR 32 Bit – schreib lieber `int32_t` (bzw. `int64_t` statt `long long`).',
     float: 'Kommazahlen (`float`) unterstützt der Simulator nicht – und der ATmega2560 hat keine FPU. Tipp: Festkomma, z.B. Millivolt in `uint16_t` statt Volt.',
     double: 'Kommazahlen (`double`) unterstützt der Simulator nicht – und der ATmega2560 hat keine FPU. Tipp: Festkomma, z.B. Millimeter in `int16_t` statt Meter.',
-    bool: '`bool` gibt es nur mit <stdbool.h>. Nimm hier `uint8_t` mit den Werten 0 und 1.',
-    _Bool: 'Nimm hier `uint8_t` mit den Werten 0 und 1.',
     size_t: '`size_t` ist auf dem AVR 16 Bit – nimm `uint16_t`.'
   };
   var QUAL = { 'const': 1, 'volatile': 1, 'static': 1, 'register': 1, 'extern': 1, 'inline': 1 };
@@ -137,7 +136,7 @@
     malloc: 'Dynamischer Speicher (`malloc`) wird im Simulator nicht unterstützt.',
     sleep: 'Nimm `_delay_ms(…)`.'
   };
-  var OK_INCLUDES = { 'avr/io.h': 1, 'stdint.h': 1, 'util/delay.h': 1 };
+  var OK_INCLUDES = { 'avr/io.h': 1, 'stdint.h': 1, 'util/delay.h': 1, 'stdbool.h': 1 };
 
   /* ---------- Fehler ---------- */
   function SimError(msg, line, col) { this.msg = msg; this.line = line || 0; this.col = col || 0; }
@@ -267,6 +266,13 @@
         macros[tok.v].toks.forEach(function (mt) {
           expand({ t: mt.t, v: mt.v, ty: mt.ty, text: mt.text, line: tok.line, col: tok.col }, h, depth + 1);
         });
+        return;
+      }
+      if (tok.t === 'id' && tok.v === '_Bool') tok = { t: 'id', v: 'bool', text: tok.text, line: tok.line, col: tok.col };
+      else if (tok.t === 'id' && tok.v === 'bool' && !info.includes['stdbool.h']) {
+        err('`bool` gibt es nur mit `#include <stdbool.h>` – schreib diese Zeile oben in dein Programm.', tok);
+      } else if (tok.t === 'id' && (tok.v === 'true' || tok.v === 'false') && info.includes['stdbool.h']) {
+        out.push({ t: 'num', v: tok.v === 'true' ? 1n : 0n, ty: 'int16_t', text: tok.v, line: tok.line, col: tok.col });
         return;
       }
       if (tok.t === 'id' && PREDEF[tok.v] !== undefined) {
@@ -1018,7 +1024,7 @@
   M.endScope = function () { this.top().scopes.pop(); };
   M.conv = function (v, ty, at, label, isReg) {
     var w = wrapT(v, ty);
-    if (w !== v) {
+    if (w !== v && !T[ty].bool) {
       var i = T[ty];
       if (isReg) this.say('info', at, '`' + label + '` hat nur ' + i.bits + ' Bit: ' + v + ' passt nicht hinein – gespeichert wird ' + w + ' (nur die unteren ' + i.bits + ' Bit).', 'conv');
       else if (i.s) this.say('warn', at, '`' + label + '`: Der Wert ' + v + ' passt nicht in `' + ty + '` (' + i.min + ' bis ' + i.max + ') – gespeichert wird ' + w + '. Bei Typen mit Vorzeichen ist das in C nicht garantiert (implementierungsabhängig); avr-gcc schneidet die oberen Bits ab.', 'conv');
@@ -1441,7 +1447,7 @@
         val = '{' + v.data.slice(0, 8).map(String).join(', ') + (v.len > 8 ? ', …' : '') + '}';
         bin = v.len + ' × ' + T[v.ty].bytes + ' B';
       } else {
-        val = v.init ? v.v.toString() : '?';
+        val = v.init ? (T[v.ty].bool ? (v.v ? 'true (1)' : 'false (0)') : v.v.toString()) : '?';
         bin = T[v.ty].bits <= 16 ? toBin(v.v, v.ty) : toHex(v.v, v.ty);
       }
       return { name: v.arr ? v.name + '[' + v.len + ']' : v.name, ty: v.ty, value: val, bin: bin, scope: scope, init: v.init };
@@ -1688,7 +1694,7 @@
     ['main', 'F_CPU', 'int', 'true', 'false', 'NULL', 'define', 'include'].forEach(function (k) { RESERVED[k] = 1; });
 
     /* Deklarierte Namen im Code (fuer Vorschlaege) */
-    var TYPE_RE = /\b(u?int(?:8|16|32|64)_t|void|int)\s+(?:const\s+)?([A-Za-z_]\w*)\s*(\(|\[)?/g;
+    var TYPE_RE = /\b(u?int(?:8|16|32|64)_t|bool|void|int)\s+(?:const\s+)?([A-Za-z_]\w*)\s*(\(|\[)?/g;
     function symbols(src) {
       var mk = maskCode(src), out = Object.create(null), m;
       function put(name, kind, detail) { if (!RESERVED[name] && !out[name]) out[name] = { name: name, kind: kind, detail: detail }; }
@@ -1714,7 +1720,9 @@
       return out;
     }
     var STATIC_AC = [];
-    Object.keys(T).forEach(function (k) { STATIC_AC.push({ name: k, kind: 'Typ', detail: T[k].bits + ' Bit, ' + (T[k].s ? 'mit' : 'ohne') + ' VZ' }); });
+    Object.keys(T).forEach(function (k) { STATIC_AC.push({ name: k, kind: 'Typ', detail: T[k].bool ? '0 oder 1 (stdbool.h)' : T[k].bits + ' Bit, ' + (T[k].s ? 'mit' : 'ohne') + ' VZ' }); });
+    STATIC_AC.push({ name: 'true', kind: 'Konstante', detail: '1 (stdbool.h)' });
+    STATIC_AC.push({ name: 'false', kind: 'Konstante', detail: '0 (stdbool.h)' });
     'if else while for do return break continue sizeof const void'.split(' ').forEach(function (k) { STATIC_AC.push({ name: k, kind: 'Schlüsselwort', detail: '' }); });
     var REG_DETAIL = { PORTA: 'LEDs', PORTB: 'LEDs', DDRA: 'Richtung A', DDRB: 'Richtung B', PINC: 'Schalter lesen', PORTC: 'Port C', DDRC: 'Richtung C', PINL: 'Taster lesen', PORTL: 'Port L', DDRL: 'Richtung L', PORTH: 'RGB-LED', DDRH: 'Richtung H' };
     Object.keys(REGS).forEach(function (k) { STATIC_AC.push({ name: k, kind: 'Register', detail: REGS[k].info || REG_DETAIL[k] || '' }); });
@@ -2633,8 +2641,8 @@
           cons
         ]),
         el('section', { class: 'task-card sim-right', 'aria-label': 'Variablen und LEDs' }, [
-          varTable,
           board,
+          varTable,
           regTable
         ])
       ]),
