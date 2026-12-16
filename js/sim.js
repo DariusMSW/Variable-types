@@ -150,15 +150,15 @@
   var OPS1 = '+-*/%<>=!~&|^?:;,(){}[].#';
 
   function stripComments(src) {
-    var out = [], i = 0, n = src.length, line = 1;
+    var out = [], i = 0, n = src.length, line = 1, lineStart = 0;
     while (i < n) {
       var c = src[i], d = src[i + 1];
       if (c === '/' && d === '/') { while (i < n && src[i] !== '\n') { out.push(' '); i++; } continue; }
       if (c === '/' && d === '*') {
-        var sl = line, sc = i;
+        var sl = line, sc = i - lineStart;
         out.push('  '); i += 2;
         while (i < n && !(src[i] === '*' && src[i + 1] === '/')) {
-          if (src[i] === '\n') { out.push('\n'); line++; } else out.push(' ');
+          if (src[i] === '\n') { out.push('\n'); line++; lineStart = i + 1; } else out.push(' ');
           i++;
         }
         if (i >= n) err('Der Kommentar `/*` wird nie mit `*/` geschlossen.', { line: sl, col: sc + 1 });
@@ -173,7 +173,7 @@
         if (i < n && src[i] === c) { out.push(c); i++; }
         continue;
       }
-      if (c === '\n') line++;
+      if (c === '\n') { line++; lineStart = i + 1; }
       out.push(c); i++;
     }
     return out.join('');
@@ -326,13 +326,18 @@
       err('Die Direktive `#' + name + '` wird im Simulator nicht unterstützt.', at);
     }
     for (var li = 0; li < lines.length; li++) {
-      var L = lines[li], ln = li + 1;
-      while (/\\\s*$/.test(L) && li + 1 < lines.length) L = L.replace(/\\\s*$/, ' ') + lines[++li];
+      var L = lines[li], ln = li + 1, parts = [{ text: L, ln: ln }];
+      while (/\\\s*$/.test(L) && li + 1 < lines.length) {
+        parts[parts.length - 1].text = parts[parts.length - 1].text.replace(/\\\s*$/, ' ');
+        li++; parts.push({ text: lines[li], ln: li + 1 });
+        L = L.replace(/\\\s*$/, ' ') + lines[li];
+      }
       var mm = /^\s*#\s*(\w*)\s*(.*?)\s*$/.exec(L);
       if (mm) { directive(mm[1], mm[2], ln, L.indexOf('#') + 1); continue; }
       if (!on()) continue;
       var lt = [];
-      lexLine(L, ln, lt, diag);
+      // Fortsetzungszeilen (\ am Zeilenende) einzeln lesen, damit Zeile und Spalte in Meldungen stimmen
+      parts.forEach(function (p) { lexLine(p.text, p.ln, lt, diag); });
       for (var k = 0; k < lt.length; k++) expand(lt[k], {}, 0);
     }
     if (cond.length) err('`#if…` ohne passendes `#endif`.', { line: cond[cond.length - 1].line, col: 1 });
@@ -368,8 +373,8 @@
     return t.t === 'id' && !!(T[t.v] || BAD_TYPES[t.v] || QUAL[t.v] || UNSUP[t.v] || t.v === 'void');
   };
   P.typeSpec = function (allowVoid) {
-    var isConst = false;
-    while (this.peek().t === 'id' && QUAL[this.peek().v]) if (this.next().v === 'const') isConst = true;
+    var isConst = false, isStatic = false;
+    while (this.peek().t === 'id' && QUAL[this.peek().v]) { var q = this.next().v; if (q === 'const') isConst = true; else if (q === 'static') isStatic = true; }
     var t = this.peek();
     if (t.t !== 'id') err('Hier wird ein Typ erwartet (z.B. `uint8_t`).', t);
     if (UNSUP[t.v]) err(UNSUP[t.v], t);
@@ -382,9 +387,9 @@
       if (t.v === 'int' && this.is('main', 1)) { this.next(); return { ty: 'int16_t', isConst: isConst, intMain: true, tok: t }; }
       err('Den Typ `' + t.v + '` bietet der Simulator nicht an. ' + BAD_TYPES[t.v], t);
     } else err('Unbekannter Typ `' + t.v + '`.', t);
-    while (this.peek().t === 'id' && QUAL[this.peek().v]) if (this.next().v === 'const') isConst = true;
+    while (this.peek().t === 'id' && QUAL[this.peek().v]) { var q2 = this.next().v; if (q2 === 'const') isConst = true; else if (q2 === 'static') isStatic = true; }
     if (this.is('*')) err('Zeiger (`*`) werden im Simulator nicht unterstützt.', this.peek());
-    return { ty: ty, isConst: isConst, tok: t };
+    return { ty: ty, isConst: isConst, isStatic: isStatic, tok: t };
   };
   P.name = function () {
     var t = this.peek();
@@ -422,7 +427,9 @@
     if (this.is('void') && this.is(')', 1)) this.next();
     else if (!this.is(')')) {
       do {
-        var ps = this.typeSpec(false), pn = this.name();
+        var ps = this.typeSpec(false);
+        // Im Prototyp darf der Parametername fehlen: int16_t sq(int16_t);
+        var pn = (this.is(',') || this.is(')')) ? { v: null, line: ps.tok.line, col: ps.tok.col } : this.name();
         if (this.is('[')) err('Arrays als Parameter werden im Simulator nicht unterstützt.', this.peek());
         params.push({ name: pn.v, ty: ps.ty, isConst: ps.isConst, line: pn.line, col: pn.col });
       } while (this.accept(','));
@@ -430,6 +437,7 @@
     this.expect(')', 'nach den Parametern');
     var f = { name: nameTok.v, ret: spec.ty, params: params, line: nameTok.line, col: nameTok.col, body: null };
     if (this.accept(';')) return f;
+    params.forEach(function (p) { if (p.name === null) err('In der Funktionsdefinition braucht jeder Parameter einen Namen.', p); });
     if (!this.is('{')) err('Nach `' + f.name + '(…)` erwartet: `{` mit dem Funktionsrumpf.', this.peek());
     f.body = this.block();
     return f;
@@ -438,7 +446,7 @@
     var s = { k: 'decl', items: [], global: isGlobal, line: firstName.line, col: firstName.col };
     var nt = firstName;
     for (;;) {
-      var d = { name: nt.v, ty: spec.ty, isConst: spec.isConst, line: nt.line, col: nt.col, arr: false, sizeExpr: null, init: null, list: null };
+      var d = { name: nt.v, ty: spec.ty, isConst: spec.isConst, isStatic: !!spec.isStatic && !isGlobal, line: nt.line, col: nt.col, arr: false, sizeExpr: null, init: null, list: null };
       if (this.accept('[')) {
         d.arr = true;
         if (!this.is(']')) d.sizeExpr = this.assign();
@@ -659,7 +667,7 @@
   };
 
   /* ---------- Rechnen (gemeinsam fuer Pruefung und Laufzeit) ---------- */
-  var FLAG = 0, EXACT = 0n;   // 1 = vorzeichenbehafteter Ueberlauf, 2 = Schiebeweite, 4 = Division durch 0
+  var FLAG = 0, EXACT = 0n;   // 1 = vorzeichenbehafteter Ueberlauf, 2 = Schiebeweite, 3 = Ueberlauf ohne Vorzeichen, 4 = Division durch 0
   function calc(op, l, r, ct) {
     FLAG = 0;
     var i = T[ct], x;
@@ -686,7 +694,10 @@
       case '>=': return l >= r ? 1n : 0n;
     }
     var w = wrapT(x, ct);
-    if (w !== x && i.s) { FLAG = 1; EXACT = x; }
+    if (w !== x) {
+      if (i.s) { FLAG = 1; EXACT = x; }
+      else if (op === '+' || op === '*') { FLAG = 3; EXACT = x; }   // ohne Vorzeichen: erlaubter Wraparound, aber meist ein Typfehler
+    }
     return w;
   }
   function unop(op, v, ty) {
@@ -768,6 +779,7 @@
       if (isGlobal && funcs[d.name]) err('`' + d.name + '` ist schon eine Funktion.', d);
       var sc = scopes[scopes.length - 1];
       if (sc.has(d.name)) err('Die Variable `' + d.name + '` wurde in diesem Block schon deklariert (Zeile ' + sc.get(d.name).line + ').', d);
+      if (sc.fnBody && scopes[scopes.length - 2].has(d.name)) err('`' + d.name + '` ist schon ein Parameter dieser Funktion – nimm einen anderen Namen.', d);
       if (d.arr) {
         if (d.sizeExpr) {
           ex(d.sizeExpr);
@@ -785,6 +797,9 @@
         if (d.list) err('Geschweifte Klammern `{…}` gibt es nur bei Arrays.', d);
         if (d.init) ex(d.init);
       }
+      if (d.isStatic) (d.list || (d.init ? [d.init] : [])).forEach(function (e) {
+        if (constEval(e) === null) err('Eine `static`-Variable braucht einen festen Startwert (eine Zahl oder ein `#define`).', e);
+      });
       if (d.isConst && !d.init && !d.list) err('Die `const`-Variable `' + d.name + '` braucht gleich einen Startwert.', d);
       d.bytes = T[d.ty].bytes * (d.arr ? d.len : 1);
       if (d.arr && d.len > MAX_ARR) err('Das Array `' + d.name + '` ist mit ' + d.len + ' Elementen zu gross für den Simulator (höchstens ' + MAX_ARR + ').', d);
@@ -904,7 +919,11 @@
     }
     function st(s, ctx) {
       switch (s.k) {
-        case 'block': scopes.push(new Map()); s.body.forEach(function (x) { st(x, ctx); }); scopes.pop(); break;
+        case 'block': {
+          var bs = new Map();
+          if (ctx.fn && s === ctx.fn.body) bs.fnBody = true;   // Parameter und aeusserster Rumpf teilen sich in C einen Gueltigkeitsbereich
+          scopes.push(bs); s.body.forEach(function (x) { st(x, ctx); }); scopes.pop(); break;
+        }
         case 'decl': s.items.forEach(function (d) { declare(d, false); }); break;
         case 'expr':
           ex(s.e, true);
@@ -962,8 +981,9 @@
         return { ok: false, diag: diag, error: e };
       }
       if (e instanceof RangeError) {
-        diag.push({ kind: 'error', line: 0, col: 0, text: 'Der Code ist zu tief verschachtelt.' });
-        return { ok: false, diag: diag, error: e };
+        var deep = new SimError('Der Code ist zu tief verschachtelt (zu viele Klammern oder Blöcke ineinander).', 1, 1);
+        diag.push({ kind: 'error', line: deep.line, col: deep.col, text: deep.msg });
+        return { ok: false, diag: diag, error: deep };
       }
       throw e;
     }
@@ -980,7 +1000,7 @@
     var r = this.r = {};
     Object.keys(REGS).forEach(function (k) { r[k] = 0; });
     this.cycles = 0; this.steps = 0; this.delays = 0;
-    this.globals = new Map(); this.frames = [];
+    this.globals = new Map(); this.frames = []; this.statics = new Map();
     this.msgs = []; this.once = Object.create(null);
     this.state = 'ready'; this.cur = null; this.gen = null;
     this.ledChanges = 0; this.retval = null; this.errLine = 0;
@@ -1036,13 +1056,15 @@
     yield s;
     for (var k = 0; k < s.items.length; k++) {
       var d = s.items[k];
+      if (d.isStatic && this.statics.has(d)) { var sf = this.top(); sf.scopes[sf.scopes.length - 1].set(d.name, this.statics.get(d)); continue; }
       var v = { name: d.name, ty: d.ty, arr: d.arr, len: d.len, isConst: d.isConst, bytes: d.bytes, global: isGlobal, line: d.line,
-        init: isGlobal || !!d.init || d.arr, v: 0n, data: null };
+        init: isGlobal || d.isStatic || !!d.init || d.arr, v: 0n, data: null };
       if (d.arr) {
         v.data = [];
         for (var j = 0; j < d.len; j++) v.data.push(0n);
         if (d.list) for (j = 0; j < d.list.length; j++) v.data[j] = this.conv(yield* this.ev(d.list[j]), d.ty, d.list[j], d.name + '[' + j + ']');
       } else if (d.init) v.v = this.conv(yield* this.ev(d.init), d.ty, d, d.name);
+      if (d.isStatic) this.statics.set(d, v);
       if (isGlobal) this.globals.set(d.name, v);
       else { var f = this.top(); f.scopes[f.scopes.length - 1].set(d.name, v); }
     }
@@ -1064,6 +1086,10 @@
       if (FLAG === 1) {
         this.say('warn', n, 'Vorzeichenbehafteter Überlauf: ' + EXACT + ' passt nicht in `' + ct + '` (' + i.min + ' bis ' + i.max + '). In echtem C undefiniertes Verhalten – der Simulator rechnet mit Wraparound weiter (' + v + ').' +
           (ct === 'int16_t' ? ' Tipp: Hier wird in `int` (16 Bit) gerechnet. Caste einen Operanden, z.B. `(int32_t)a * b`.' : ''), 'ovf');
+      }
+      if (FLAG === 3) {
+        this.say('info', n, 'Überlauf: ' + EXACT + ' passt nicht in `' + ct + '` (0 bis ' + i.max + ') – übrig bleibt ' + v + ' (nur die unteren ' + i.bits + ' Bit).' +
+          (ct === 'uint16_t' && op === '*' ? ' Tipp: Hier wird in 16 Bit gerechnet. Caste einen Operanden, z.B. `(uint32_t)a * b`.' : ''), 'ovf');
       }
       if (FLAG === 2) this.say('warn', n, 'Schiebeweite ' + r + ' passt nicht zu `' + ct + '` (' + i.bits + ' Bit): undefiniertes Verhalten. Tipp: Für 32 Bit `1UL << n` schreiben.', 'shift');
     }
@@ -1135,6 +1161,8 @@
     return -mux - 1;
   };
   M.adcWrite = function (old, v, at) {
+    this.adcPoll();   // eine fertige Messung abschliessen, auch wenn ADCSRA vorher nicht gelesen wurde
+    old = this.r.ADCSRA;
     var A = this.adc, keepIF = (old & 0x10) && !(v & 0x10);
     var out = (v & ~0x50) | (keepIF ? 0x10 : 0) | (A.busy ? 0x40 : 0);
     if ((v & 0x40) && !A.busy) {
